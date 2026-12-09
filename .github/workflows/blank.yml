@@ -1,0 +1,116 @@
+name: win 11 + tailscale (safe)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  secure-rdp:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    env:
+      # >>> CHANGE THIS PASSWORD before you run (8+ chars, letters + numbers + symbol)
+      RDP_PASSWORD: "Change-Me-2026!"
+      # Uses the TAILSCALE_AUTHKEY secret you already have
+      TS_AUTHKEY: ${{ secrets.TAILSCALE_AUTHKEY }}
+
+    steps:
+      - name: Configure RDP (Tailscale-only access)
+        run: |
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+
+          # Only allow RDP from Tailscale addresses (100.64.0.0/10)
+          Remove-NetFirewallRule -DisplayName "RDP-Tailscale" -ErrorAction SilentlyContinue
+          New-NetFirewallRule -DisplayName "RDP-Tailscale" -Direction Inbound `
+                              -Action Allow -Protocol TCP -LocalPort 3389 `
+                              -RemoteAddress 100.64.0.0/10
+
+          Restart-Service -Name TermService -Force
+
+      - name: Create RDP user
+        run: |
+          $securePass = ConvertTo-SecureString $env:RDP_PASSWORD -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              New-LocalUser -Name "RDP" -Password $securePass -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "RDP" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "RDP" -ErrorAction SilentlyContinue
+
+          if (-not (Get-LocalUser -Name "RDP" -ErrorAction SilentlyContinue)) {
+              Write-Error "User creation failed"
+              exit 1
+          }
+
+      - name: Install Telegram at first RDP login (official link, inline script)
+        run: |
+          # 7-Zip is already preinstalled on the GitHub Windows runner image.
+          $startup = "C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Startup\setup-apps.bat"
+          $lines = @(
+            '@echo off',
+            'if exist "%APPDATA%\Telegram Desktop\Telegram.exe" exit /b',
+            'curl -s -L -o "%TEMP%\tg-setup.exe" https://telegram.org/dl/desktop/win64',
+            'start /wait "" "%TEMP%\tg-setup.exe" /VERYSILENT /NORESTART',
+            'del "%TEMP%\tg-setup.exe"'
+          )
+          Set-Content -Path $startup -Value $lines -Encoding ASCII
+
+      - name: Install Tailscale
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Connect to Tailscale
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey="$env:TS_AUTHKEY" --hostname="gh-runner-$env:GITHUB_RUN_ID"
+
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 10) {
+              $tsIP = (& $ts ip -4) | Select-Object -First 1
+              if (-not $tsIP) { Start-Sleep -Seconds 5 }
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+
+      - name: Verify RDP port
+        run: |
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Keep runner alive
+        run: |
+          Write-Host "`n=== RDP ACCESS ==="
+          Write-Host "Address:  $env:TAILSCALE_IP"
+          Write-Host "Username: RDP"
+          Write-Host "Password: (the RDP_PASSWORD you set at the top of this file)"
+          Write-Host "==================`n"
+
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP active - cancel the workflow run to stop"
+              Start-Sleep -Seconds 300
+          }
+
+      - name: Disconnect Tailscale
+        if: always()
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          if (Test-Path $ts) { & $ts logout }
